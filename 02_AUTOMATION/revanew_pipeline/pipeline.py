@@ -89,19 +89,53 @@ def sanitize(text: str, is_html: bool) -> str:
 
 # ---------- stages ----------
 
-def stage_fetch(url: str, outdir: Path, mock: bool, transcript_file: str = "") -> str:
+def stage_fetch(url: str, outdir: Path, mock: bool, transcript_file: str = "", ingest: str = "auto") -> str:
+    """Content brief or transcript -> transcript.txt.
+
+    ingest: auto | gemini | transcript | file
+      gemini    Google reads the video on their side (no youtube.com access
+                from this box, so no bot-wall). Needs GEMINI_API_KEY.
+      transcript youtube-transcript-api. Works here only sometimes: YouTube
+                intermittently RequestBlocks this datacenter IP.
+      file      the .txt Erik (or the customer) pasted from the transcript panel.
+      auto      file if given -> gemini if key -> transcript -> clear error.
+    """
     tp = outdir / "transcript.txt"
+    mock_text = "MOCK TRANSCRIPT: In this video we cover the three-step framework for automating at scale. Step one: capture. Step two: package. Step three: liquidate the ad cost with a self-liquidating offer. " * 10
+    sys.path.insert(0, str(HERE))
     if transcript_file:
         text = Path(transcript_file).read_text(errors="ignore")
         log(f"manual transcript: {len(text)} chars from {transcript_file}")
     elif mock:
-        text = "MOCK TRANSCRIPT: In this video we cover the three-step framework for automating at scale. Step one: capture. Step two: package. Step three: liquidate the ad cost with a self-liquidating offer. " * 10
-    else:
-        sys.path.insert(0, str(HERE))
+        text = mock_text
+    elif ingest == "gemini":
+        from gemini import read_video
+        text = read_video(url)
+    elif ingest == "transcript":
         from transcript import fetch_transcript
         text = fetch_transcript(url)
+    else:  # auto
+        text = None
+        if os.environ.get("GEMINI_API_KEY"):
+            try:
+                from gemini import read_video
+                log("ingest: gemini video understanding (primary)")
+                text = read_video(url)
+            except Exception as e:
+                log(f"gemini ingest failed ({e}); falling back to transcript api")
+        if text is None:
+            try:
+                from transcript import fetch_transcript
+                log("ingest: youtube-transcript-api")
+                text = fetch_transcript(url)
+            except Exception as e:
+                sys.exit(
+                    f"BOTH ingest routes failed. transcript api: {type(e).__name__}. "
+                    "Fix: add GEMINI_API_KEY to .env (aistudio.google.com, 2 min) or pass "
+                    "--transcript-file with text copied from YouTube's transcript panel."
+                )
     tp.write_text(text)
-    log(f"transcript: {len(text)} chars -> {tp}")
+    log(f"content brief: {len(text)} chars -> {tp}")
     return text
 
 
@@ -120,7 +154,7 @@ def stage_analyze(text: str, outdir: Path, mock: bool) -> dict:
         cb = complete_json(
             system="You are the RevAnew Engine. You extract the core frameworks from a creator's video transcript and design a sellable digital product ecosystem around them.",
             user=(
-                "From this transcript return JSON: {video_summary, core_frameworks[], "
+                "From this transcript or content brief return JSON: {video_summary, core_frameworks[], "
                 "suggested_price, target_audience, voice_notes}. Transcript:\n" + text[:20000]
             ),
         )
@@ -233,6 +267,8 @@ def main():
     ap.add_argument("url", nargs="?", default="manual")
     ap.add_argument("--slug")
     ap.add_argument("--transcript-file", default="", help="path to a .txt you pasted from YouTube's transcript panel")
+    ap.add_argument("--ingest", choices=["auto", "gemini", "transcript", "file"], default="auto",
+                    help="how the video content is read: gemini = Google ingests the URL (recommended, no bot-wall)")
     ap.add_argument("--mock", action="store_true")
     ap.add_argument("--only", default=",".join(ASSET_DEFS))
     ap.add_argument("--force-new", action="store_true", help="reuse nothing, new run dir")
@@ -251,7 +287,7 @@ def main():
     if bad:
         sys.exit(f"unknown asset keys: {bad}. valid: {list(ASSET_DEFS)}")
 
-    text = stage_fetch(args.url, outdir, args.mock, args.transcript_file)
+    text = stage_fetch(args.url, outdir, args.mock, args.transcript_file, args.ingest)
     cb = stage_analyze(text, outdir, args.mock)
     stage_generate(cb, text, outdir, only, args.mock)
     stage_compile(outdir)
